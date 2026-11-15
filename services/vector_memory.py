@@ -187,3 +187,42 @@ async def search_group_memory(chat_id: int, query: str, n: int = 5) -> List[str]
     except Exception as e:
         logger.warning("search_group_memory (chroma) failed, using sqlite fallback: %s", e)
         return await db.search_semantic_memory("group", chat_id, query, n)
+
+
+# ---------------------------------------------------------------- management API
+async def list_memories(scope: str = "user", scope_id=None, limit: int = 100) -> List[dict]:
+    """List stored memories (chroma or sqlite fallback). scope: 'user' | 'group' | None=all."""
+    col = _get_collection()
+    if col is None or scope is None:
+        return await db.list_semantic_memory(scope, scope_id, limit)
+    try:
+        where = {"scope": "group", "chat_id": str(scope_id)} if scope == "group" else {"user_id": str(scope_id)}
+        if scope_id is None:
+            where = {"scope": "group"} if scope == "group" else {"user_id": {"$ne": ""}}
+        data = col.get(where=where, limit=limit)
+        out = []
+        for i, mid in enumerate(data.get("ids") or []):
+            out.append({
+                "id": mid,
+                "text": (data.get("documents") or [])[i] if i < len(data.get("documents") or []) else "",
+                "metadata": (data.get("metadatas") or [])[i] if i < len(data.get("metadatas") or []) else {},
+            })
+        return out
+    except Exception as e:
+        logger.warning("list_memories (chroma) failed, sqlite fallback: %s", e)
+        return await db.list_semantic_memory(scope, scope_id, limit)
+
+
+async def delete_memory(memory_id: str, scope: str = "user") -> bool:
+    """Delete one memory by id. Tries chroma first (uuid ids), then sqlite (rowid)."""
+    col = _get_collection()
+    if col is not None:
+        try:
+            col.delete(ids=[str(memory_id)])
+            return True
+        except Exception as e:
+            logger.debug("chroma delete failed: %s", e)
+    try:
+        return await db.delete_semantic_memory(int(memory_id))
+    except (TypeError, ValueError):
+        return False

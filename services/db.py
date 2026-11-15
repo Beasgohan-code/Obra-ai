@@ -614,6 +614,68 @@ class Database:
             await db.execute("DELETE FROM semantic_memory WHERE scope=? AND scope_id=?", (scope, str(scope_id)))
             await db.commit()
 
+    async def list_semantic_memory(self, scope: str = None, scope_id=None, limit: int = 100) -> List[Dict[str, Any]]:
+        async with aiosqlite.connect(self.path) as db:
+            db.row_factory = aiosqlite.Row
+            if scope and scope_id is not None:
+                cur = await db.execute(
+                    "SELECT rowid AS id, scope, scope_id, text, metadata, created_at FROM semantic_memory WHERE scope=? AND scope_id=? ORDER BY rowid DESC LIMIT ?",
+                    (scope, str(scope_id), limit),
+                )
+            elif scope:
+                cur = await db.execute(
+                    "SELECT rowid AS id, scope, scope_id, text, metadata, created_at FROM semantic_memory WHERE scope=? ORDER BY rowid DESC LIMIT ?",
+                    (scope, limit),
+                )
+            else:
+                cur = await db.execute(
+                    "SELECT rowid AS id, scope, scope_id, text, metadata, created_at FROM semantic_memory ORDER BY rowid DESC LIMIT ?",
+                    (limit,),
+                )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def delete_semantic_memory(self, row_id: int) -> bool:
+        async with aiosqlite.connect(self.path) as db:
+            cur = await db.execute("DELETE FROM semantic_memory WHERE rowid=?", (int(row_id),))
+            await db.commit()
+            return cur.rowcount == 1
+
+    # ---------- Billing / premium admin views ----------
+    async def list_premium_users(self, limit: int = 100) -> List[Dict[str, Any]]:
+        async with aiosqlite.connect(self.path) as db:
+            db.row_factory = aiosqlite.Row
+            await db.execute("""CREATE TABLE IF NOT EXISTS user_premium (
+                user_id INTEGER PRIMARY KEY, until_ts TEXT NOT NULL,
+                stars_paid INTEGER DEFAULT 0, updated_at TEXT)""")
+            cur = await db.execute(
+                "SELECT user_id, until_ts, stars_paid, updated_at FROM user_premium ORDER BY until_ts DESC LIMIT ?",
+                (limit,),
+            )
+            rows = []
+            for r in await cur.fetchall():
+                d = dict(r)
+                try:
+                    d["active"] = datetime.fromisoformat(d["until_ts"]) > datetime.utcnow()
+                except Exception:
+                    d["active"] = False
+                rows.append(d)
+            return rows
+
+    async def list_payments(self, limit: int = 100) -> List[Dict[str, Any]]:
+        async with aiosqlite.connect(self.path) as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                "SELECT charge_id, user_id, payload, amount, created_at FROM processed_payments ORDER BY rowid DESC LIMIT ?",
+                (limit,),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def db_file_size(self) -> int:
+        try:
+            return os.path.getsize(self.path)
+        except Exception:
+            return 0
+
     async def save_business_connection(self, connection_id: str, user_id: int, is_enabled: bool = True, can_reply: bool = True, raw: dict = None):
         async with aiosqlite.connect(self.path) as db:
             await db.execute(

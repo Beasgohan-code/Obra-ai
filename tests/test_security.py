@@ -271,3 +271,84 @@ class TestProviderPool(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDashboardNewApis(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        asyncio.run(db.init())
+        from fastapi.testclient import TestClient
+        cls.client = TestClient(app)
+        r = cls.client.get("/")
+        csrf_cookie = cls.client.cookies.get("obra_csrf")
+        cls.client.post("/login", data={"secret": "test-secret-123", "csrf": csrf_cookie}, follow_redirects=False)
+
+    def _csrf(self):
+        import re
+        r = self.client.get("/dashboard")
+        return re.search(r'name="csrf" content="([^"]+)"', r.text).group(1)
+
+    def test_new_read_apis(self):
+        for path in ("/api/memory", "/api/billing", "/api/system", "/api/agents", "/api/settings"):
+            r = self.client.get(path)
+            self.assertEqual(r.status_code, 200, path)
+            self.assertIsInstance(r.json(), dict)
+
+    def test_settings_masks_keys(self):
+        r = self.client.get("/api/settings")
+        raw_keys = {p["name"]: p["api_key"] for p in settings.provider_chain()}
+        for p in r.json()["providers"]:
+            key = p["key"]
+            raw = raw_keys.get(p["name"], "")
+            if raw:
+                self.assertNotEqual(key, raw)          # never the full key
+                self.assertNotIn(raw, key)             # full key must not appear
+                self.assertLessEqual(len(key), len(raw))  # masked is shorter
+            else:
+                self.assertEqual(key, "")
+
+    def test_agents_api(self):
+        d = self.client.get("/api/agents").json()
+        names = [a["name"] for a in d["agents"]]
+        for a in ("default", "coder", "researcher", "writer", "solver", "summarizer", "terminal"):
+            self.assertIn(a, names)
+
+    def test_memory_list_and_delete(self):
+        from services import vector_memory
+        uid = 31337
+        asyncio.run(vector_memory.add_memory(uid, "test memory for deletion xyz", metadata={"t": 1}))
+        lst = asyncio.run(vector_memory.list_memories("user", uid, 50))
+        self.assertTrue(any("deletion xyz" in (m.get("text") or "") for m in lst))
+        # via HTTP
+        r = self.client.get(f"/api/memory?scope=user&scope_id={uid}")
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(any("deletion xyz" in (m.get("text") or "") for m in r.json()["memories"]))
+        target = next(m for m in r.json()["memories"] if "deletion xyz" in (m.get("text") or ""))
+        csrf = self._csrf()
+        r = self.client.post("/api/memory/delete", data={"id": str(target["id"]), "scope": "user"}, headers={"X-CSRF-Token": csrf})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["ok"])
+        lst2 = asyncio.run(vector_memory.list_memories("user", uid, 50))
+        self.assertFalse(any("deletion xyz" in (m.get("text") or "") for m in lst2))
+
+    def test_memory_delete_requires_csrf(self):
+        r = self.client.post("/api/memory/delete", data={"id": "1", "scope": "user"})
+        self.assertEqual(r.status_code, 403)
+
+    def test_provider_test_unknown(self):
+        csrf = self._csrf()
+        r = self.client.post("/api/providers/test", data={"name": "no-such-provider"}, headers={"X-CSRF-Token": csrf})
+        self.assertEqual(r.status_code, 404)
+
+    def test_billing_shape(self):
+        d = self.client.get("/api/billing").json()
+        self.assertIn("premium_users", d)
+        self.assertIn("payments", d)
+        self.assertIn("usage_series", d)
+        self.assertIn("stars_price", d)
+
+    def test_system_shape(self):
+        d = self.client.get("/api/system").json()
+        for k in ("python", "uptime_seconds", "db_size_bytes", "chroma_available", "scheduler_running", "providers", "quotas"):
+            self.assertIn(k, d)
+        self.assertFalse(d["chroma_available"])  # chromadb not installed in test env

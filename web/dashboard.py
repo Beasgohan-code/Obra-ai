@@ -329,6 +329,180 @@ async def api_unblock(request: Request, user_id: int = Form(...), sess: dict = D
     return {"ok": True}
 
 
+# ---------------------------------------------------------------- memory management
+@app.get("/api/memory")
+async def api_memory(scope: str = "", scope_id: str = "", _=Depends(require_auth)):
+    from services import vector_memory
+    sc = scope or None
+    sid = scope_id if scope_id else None
+    return {"memories": await vector_memory.list_memories(sc or "user", sid, limit=200) if sc else await vector_memory.list_memories(None, None, 200)}
+
+
+@app.post("/api/memory/delete")
+async def api_memory_delete(request: Request, sess: dict = Depends(require_auth)):
+    require_csrf(request, sess, (await request.form()).get("csrf"))
+    form = await request.form()
+    mid = str(form.get("id", ""))
+    scope = str(form.get("scope", "user"))
+    if not mid:
+        raise HTTPException(400, "missing id")
+    from services import vector_memory
+    ok = await vector_memory.delete_memory(mid, scope)
+    return {"ok": ok}
+
+
+# ---------------------------------------------------------------- billing / usage
+@app.get("/api/billing")
+async def api_billing(_=Depends(require_auth)):
+    return {
+        "premium_users": await db.list_premium_users(),
+        "payments": await db.list_payments(),
+        "usage_series": await db.usage_series(30),
+        "stars_price": int(getattr(settings, "PREMIUM_STARS_PRICE", 50) or 50),
+    }
+
+
+# ---------------------------------------------------------------- system health
+@app.get("/api/system")
+async def api_system(_=Depends(require_auth)):
+    import platform, sys
+    from services import vector_memory
+    from services.scheduler import _scheduler
+    jobs = []
+    try:
+        if _scheduler:
+            jobs = [{"id": j.id, "next_run": str(j.next_run_time)} for j in _scheduler.get_jobs()]
+    except Exception:
+        pass
+    return {
+        "python": sys.version.split()[0],
+        "platform": platform.platform(),
+        "uptime_seconds": int(time.time() - _START),
+        "started_at": _START_ISO,
+        "db_path": settings.DB_PATH,
+        "db_size_bytes": await db.db_file_size(),
+        "chroma_available": vector_memory._get_collection() is not None,
+        "chroma_path": settings.CHROMA_PATH,
+        "mode": settings.MODE,
+        "scheduler_running": _scheduler is not None and _scheduler.running,
+        "skill_jobs": jobs,
+        "providers": [p["name"] for p in settings.provider_chain()],
+        "model": settings.MODEL,
+        "rate_limit": [settings.RATE_LIMIT_MESSAGES, settings.RATE_LIMIT_WINDOW_SECONDS],
+        "quotas": {"daily": settings.DAILY_QUOTA, "daily_premium": settings.DAILY_QUOTA_PREMIUM,
+                   "monthly": settings.MONTHLY_QUOTA, "monthly_premium": settings.MONTHLY_QUOTA_PREMIUM},
+    }
+
+
+# ---------------------------------------------------------------- agents & models
+@app.get("/api/agents")
+async def api_agents(_=Depends(require_auth)):
+    from services.llm import AGENTS
+    return {
+        "agents": [
+            {"name": k, "model": settings.model_for(k), "prompt_preview": (v or "")[:200]}
+            for k, v in AGENTS.items()
+        ],
+        "default_model": settings.MODEL,
+        "model_overrides": {
+            "MODEL_CODER": settings.MODEL_CODER, "MODEL_RESEARCHER": settings.MODEL_RESEARCHER,
+            "MODEL_WRITER": settings.MODEL_WRITER,
+        },
+    }
+
+
+# ---------------------------------------------------------------- settings (masked, read-only)
+@app.get("/api/settings")
+async def api_settings(_=Depends(require_auth)):
+    def mask(k: str) -> str:
+        return (k[:4] + "…" + k[-4:]) if len(k) > 10 else ("set" if k else "")
+    chain = settings.provider_chain()
+    return {
+        "providers": [{"name": p["name"], "base_url": p["base_url"], "model": p["model"], "key": mask(p["api_key"])} for p in chain],
+        "model": settings.MODEL,
+        "embedding_model": settings.EMBEDDING_MODEL,
+        "mode": settings.MODE,
+        "webhook_path": settings.WEBHOOK_PATH,
+        "rich_messages": bool(getattr(settings, "USE_RICH_MESSAGES", True)),
+        "auto_react": settings.AUTO_REACT,
+        "auto_project_title": settings.AUTO_PROJECT_TITLE,
+        "auto_facts": settings.ENABLE_AUTO_FACTS,
+        "sandbox": settings.ENABLE_SANDBOX,
+        "max_history_turns": settings.MAX_HISTORY_TURNS,
+        "rate_limit": {"messages": settings.RATE_LIMIT_MESSAGES, "window_s": settings.RATE_LIMIT_WINDOW_SECONDS},
+        "quotas": {"daily": settings.DAILY_QUOTA, "daily_premium": settings.DAILY_QUOTA_PREMIUM,
+                   "monthly": settings.MONTHLY_QUOTA, "monthly_premium": settings.MONTHLY_QUOTA_PREMIUM,
+                   "stars_price": settings.PREMIUM_STARS_PRICE},
+        "dashboard_port": settings.DASHBOARD_PORT,
+        "has_dashboard_secret": bool(settings.DASHBOARD_SECRET and settings.DASHBOARD_SECRET != "change-me"),
+        "admins": settings.admin_list,
+        "optional_keys": {
+            k: bool(getattr(settings, k, "")) for k in
+            ("SERPER_API_KEY", "TAVILY_API_KEY", "OPENWEATHER_API_KEY", "GITHUB_TOKEN",
+             "GOOGLE_ACCESS_TOKEN", "GITHUB_WEBHOOK_SECRET", "WHISPER_MODEL", "TTS_MODEL")
+        },
+    }
+
+
+# ---------------------------------------------------------------- provider health check
+@app.post("/api/providers/test")
+async def api_provider_test(request: Request, sess: dict = Depends(require_auth)):
+    require_csrf(request, sess, (await request.form()).get("csrf"))
+    form = await request.form()
+    name = str(form.get("name", ""))
+    chain = settings.provider_chain()
+    prov = next((p for p in chain if p["name"] == name), None)
+    if not prov:
+        raise HTTPException(404, f"provider '{name}' not configured")
+    import time as _t
+    from openai import AsyncOpenAI
+    from services.llm import pool
+    t0 = _t.time()
+    try:
+        client = AsyncOpenAI(api_key=prov["api_key"], base_url=prov["base_url"], timeout=30.0)
+        resp = await client.chat.completions.create(
+            model=prov.get("model") or settings.MODEL,
+            messages=[{"role": "user", "content": "Reply with exactly: OK"}],
+            max_tokens=8, temperature=0,
+        )
+        latency = int((_t.time() - t0) * 1000)
+        content = (resp.choices[0].message.content or "").strip()
+        pool._mark(name, True)
+        return {"ok": True, "provider": name, "model": prov.get("model"), "latency_ms": latency, "reply": content[:50]}
+    except Exception as e:
+        pool._mark(name, False, str(e)[:200])
+        return {"ok": False, "provider": name, "latency_ms": int((_t.time() - t0) * 1000), "error": str(e)[:300]}
+
+
+# ---------------------------------------------------------------- SSE log stream
+@app.get("/api/logs/stream")
+async def api_logs_stream(request: Request, _=Depends(require_auth)):
+    from fastapi.responses import StreamingResponse
+
+    async def gen():
+        last_id = 0
+        yield "event: hello\ndata: {\"ok\":true}\n\n"
+        while True:
+            if await request.is_disconnected():
+                break
+            try:
+                async with __import__("aiosqlite").connect(settings.DB_PATH) as conn:
+                    conn.row_factory = __import__("aiosqlite").Row
+                    cur = await conn.execute(
+                        "SELECT rowid AS rid, user_id, chat_id, event, meta, created_at FROM usage_stats WHERE rowid>? ORDER BY rowid ASC LIMIT 50",
+                        (last_id,),
+                    )
+                    rows = [dict(r) for r in await cur.fetchall()]
+                for r in rows:
+                    last_id = max(last_id, r["rid"])
+                    yield f"data: {json.dumps(r, default=str)}\n\n"
+            except Exception as e:
+                yield f"event: error\ndata: {json.dumps({'error': str(e)[:120]})}\n\n"
+            await __import__("asyncio").sleep(2)
+
+    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+
 # ---------------------------------------------------------------- Mini App backend
 @app.post("/api/miniapp/verify")
 async def miniapp_verify(request: Request):

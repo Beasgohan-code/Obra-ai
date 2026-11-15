@@ -115,3 +115,17 @@ Docker: `docker compose up -d --build` (ports 8080; add 8081 for webhook mode).
 - Mini App: file upload + voice record inside WebApp, streaming answers.
 - Optional: move sessions/rate-limits to Redis for multi-instance deploys.
 - chromadb remains in requirements for production vector quality, but is now optional at runtime.
+
+## Addendum — stage 4 (dashboard depth + memory management)
+
+New live dashboard sections & APIs (all session+CSRF protected):
+- **Memory management**: `GET /api/memory?scope=&scope_id=` + `POST /api/memory/delete` — lists/deletes vector or sqlite-fallback memories (`vector_memory.list_memories` / `delete_memory` work across both backends)
+- **Billing**: `GET /api/billing` — premium users (active/expired), processed Stars payments, 30-day usage series
+- **Agents**: `GET /api/agents` — agent roster + per-agent model routing (`model_for`)
+- **System health**: `GET /api/system` — python/platform, uptime, DB size, chroma vs sqlite fallback, scheduler + skill jobs, providers, quotas
+- **Settings**: `GET /api/settings` — provider chain with **masked** keys, limits, optional-key presence (booleans only)
+- **Logs**: `GET /api/logs` + `GET /api/logs/stream` (SSE live tail in the UI)
+- **Provider health check**: `POST /api/providers/test` — real tiny completion per provider with latency, updates pool stats; "▶ test" button in the Providers table
+- Fixed leftover inline `onclick=` handlers (CSP `script-src 'self'` blocks them) → event delegation
+
+Tests: **79 passing** (`BOT_TOKEN=123:xxx python -m unittest discover -s tests`), incl. new-API auth, key masking, memory list/delete round-trip, CSRF enforcement, provider-test 404/403. Live smoke-tested all endpoints over HTTP.
